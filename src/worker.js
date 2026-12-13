@@ -441,7 +441,9 @@ async function historyHandler(request, user, db) {
     LIMIT ?
   `).bind(user.id, limit).all();
 
-  return responseJson({ messages: (result.results || []).reverse() });
+  const messages = (result.results || []).reverse();
+  // history оставлен для старых сборок Flutter, которые читали это поле.
+  return responseJson({ messages, history: messages });
 }
 
 async function memoryHandler(request, user, db) {
@@ -452,6 +454,7 @@ async function memoryHandler(request, user, db) {
 
     return responseJson({
       memory: row?.content || "",
+      content: row?.content || "",
       updated_at: row?.updated_at || null
     });
   }
@@ -586,6 +589,41 @@ async function userDataHandler(request, user, db) {
   });
 }
 
+// Interactions API can return text in steps, output_text or output depending
+// on the model and API version. Keep all variants so a valid answer is not
+// lost when the response shape changes.
+function interactionAnswer(result) {
+  const steps = Array.isArray(result?.steps) ? result.steps : [];
+  const fromSteps = steps
+    .filter((step) => step && step.type === "model_output")
+    .flatMap((step) => (Array.isArray(step.content) ? step.content : []))
+    .filter((item) => item && item.type === "text")
+    .map((item) => String(item.text || ""))
+    .join("\n")
+    .trim();
+  if (fromSteps) return fromSteps;
+
+  if (typeof result?.output_text === "string") {
+    return result.output_text.trim();
+  }
+
+  if (typeof result?.output === "string") {
+    return result.output.trim();
+  }
+
+  if (Array.isArray(result?.output)) {
+    const fromOutput = result.output
+      .flatMap((item) => (Array.isArray(item?.content) ? item.content : [item]))
+      .filter((item) => item && item.type === "text")
+      .map((item) => String(item.text || ""))
+      .join("\n")
+      .trim();
+    if (fromOutput) return fromOutput;
+  }
+
+  return "";
+}
+
 async function aiHandler(request, env, user) {
   if (request.method !== "POST") {
     return responseJson({ error: "Method not allowed" }, 405, { Allow: "POST" });
@@ -626,8 +664,9 @@ async function aiHandler(request, env, user) {
     (personal ? "\n\nНЕДАВНЯЯ ИСТОРИЯ ЭТОГО АККАУНТА:\n" + JSON.stringify(personal.recent_history) : "") +
     "\n\nВОПРОС:\n" + question;
 
-  // Сохраняем текущую последовательность моделей и endpoint из рабочего Worker.
-  const models = ["gemini-3.7-flash", "gemini-3.5-flash-lite"];
+  // Актуальные модели Interactions API. Если модель недоступна ключу или
+  // региону, пробуем следующую, а не завершаем запрос первой ошибкой.
+  const models = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"];
   let lastError = "";
 
   for (const model of models) {
@@ -669,19 +708,18 @@ async function aiHandler(request, env, user) {
       lastError =
         "Gemini " + model + " HTTP " + response.status + ": " +
         (result?.error?.message || raw.slice(0, 800));
+      console.error("AI model request failed", model, response.status, lastError);
 
-      if ([429, 500, 502, 503, 504].includes(response.status)) continue;
+      // 400/404 тоже пробуем на следующей модели: так ключ без доступа к
+      // конкретной модели всё равно получает ответ через запасную.
+      if ([400, 404, 408, 409, 425, 429, 500, 502, 503, 504].includes(response.status)) {
+        continue;
+      }
 
       return responseJson({ error: lastError }, 502);
     }
 
-    const answer = (result?.steps || [])
-      .filter(step => step.type === "model_output")
-      .flatMap(step => step.content || [])
-      .filter(item => item.type === "text")
-      .map(item => item.text || "")
-      .join("\n")
-      .trim();
+    const answer = interactionAnswer(result);
 
     if (answer) {
       if (user) {
@@ -699,7 +737,11 @@ async function aiHandler(request, env, user) {
       });
     }
 
-    lastError = "Модель " + model + " не вернула текстовый ответ";
+    const modelError = Array.isArray(result?.errors) && result.errors.length
+      ? ": " + result.errors.map((e) => e?.message || String(e)).join("; ")
+      : "";
+    lastError = "Модель " + model + " не вернула текстовый ответ" + modelError;
+    console.error("AI model returned no text", model, result?.status || "");
   }
 
   return responseJson({
